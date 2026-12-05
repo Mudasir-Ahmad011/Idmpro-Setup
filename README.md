@@ -2,7 +2,7 @@
 
 A download manager built the way IDM is built: a desktop app that owns the
 downloading, plus a browser extension that hands it every download you start in
-Chrome or Edge.
+Chrome, Edge or Firefox.
 
 - **Multi-connection downloads** — a file is split across up to 32 parallel HTTP
   range requests written into one sparse file.
@@ -21,6 +21,9 @@ Chrome or Edge.
 - **In-page download panel** — a button floats over any video on any page;
   clicking it lists the real available qualities and sends the chosen one
   straight to the queue.
+- **Ten languages** — English (default), Urdu, Arabic, Hindi, Chinese
+  (Simplified), Russian, French, Spanish, German and Turkish, in the app and in
+  the extension. Urdu and Arabic are laid out right-to-left.
 - **Windows installer** — `Setup.exe` installs the app and registers the native
   messaging host for every Chromium browser on the machine.
 
@@ -171,13 +174,15 @@ populates and every build re-downloads it. Two fixes:
 ## Tests
 
 ```bash
-npm test                            # all three suites
+npm test                            # every suite below except --live
 
 node scripts/test-engine.js         # engine correctness
 node scripts/test-integration.js    # the whole browser handoff chain
 node scripts/test-video.js          # format selection and tool presence
 node scripts/test-video.js --live   # downloads a real video end to end
 node scripts/test-hls.js            # caught streams: playlists, segments, mp4
+node scripts/test-intercept.js      # the extension's capture rules, both browsers
+node scripts/test-i18n.js           # every language has every text
 ```
 
 `test-engine.js` runs a 24 MB download against a local range-capable server,
@@ -393,6 +398,11 @@ and a download that has already finished can no longer be cancelled, so Chrome
 would keep it. Settings are hydrated when the worker starts and refreshed from
 `storage.onChanged`, keeping the hot path synchronous.
 
+Only a download that is in progress and started in the last minute is claimed.
+When the browser starts it loads its download history, and it can report those
+old entries -- finished, or cut off when the PC was switched off -- as if they
+were new. Claiming them would open the app's download window out of nowhere.
+
 **The link hook.** Some files never reach that event at all. Chrome renders a
 PDF in its built-in viewer instead of downloading it, so no download is ever
 created. `content.js` therefore watches clicks in the capture phase and claims
@@ -475,6 +485,42 @@ renamed into place only when every segment reports complete.
 
 ---
 
+## Languages
+
+The language is a setting, chosen separately in two places: the app under
+Settings → Language, and the extension in its popup. English is the default.
+A change applies at once, in every open window, with no restart.
+
+```
+  src/i18n/index.js        the language list, and t(lang, key, params)
+  src/i18n/locales/*.json  one file per language, the same keys in each
+  extension/i18n.js        the extension's texts, all languages in one file
+```
+
+- **The app.** The preload fills every element marked `data-i18n` and exposes
+  `idm.i18n.t()` to the window's script. The main process translates the tray
+  menu and dialogs, and broadcasts `i18n:changed` when the setting changes.
+- **The extension.** `i18n.js` is loaded before `background.js` (through
+  `importScripts` in Chrome's service worker, as an extra background script
+  in Firefox) and before `content.js`.
+- **Plurals** use `Intl.PluralRules`: a key such as `stat.downloads` has
+  `.one` and `.other` forms.
+- **Right-to-left.** Urdu and Arabic set `dir="rtl"` on the page. The CSS uses
+  logical properties (`padding-inline-start`, `text-align: end`), so the
+  layout turns around by itself. Filenames, addresses, sizes and speeds are
+  isolated so they still read left to right.
+- **Missing text** falls back to English, and a missing key shows the key.
+
+To add a language, copy `en.json`, translate the values, and add the language
+to the list in `src/i18n/index.js` and to `extension/i18n.js`.
+`npm run test:i18n` checks that every language has every key and keeps every
+`{placeholder}`.
+
+Messages that come from a server or from yt-dlp (`HTTP 403`, format names
+such as `720p mp4`) are shown as they arrive, in English.
+
+---
+
 ## Updates
 
 Installed copies keep themselves up to date from this repo's GitHub releases,
@@ -501,9 +547,13 @@ The regular and store builds read separate feeds, `latest.yml` and
 
 ### Releasing an update
 
-1. Raise `version` in `package.json`. Every release needs a new number: an
+1. Raise `version` in `package.json` and in `extension/manifest.json`. The
+   app and the extension always carry the same version, and the extension
+   packaging stops if they differ. Every release needs a new number: an
    installer replaced under the same version is never offered to anyone.
-2. `npm run dist` and `npm run dist:store`.
+2. `npm run dist` and `npm run dist:store`. For the browser stores,
+   `npm run chrome-zip` and `npm run xpi` write
+   `dist/idmpro-chrome-<version>.zip` and `dist/idmpro-firefox-<version>.xpi`.
 3. Create a GitHub release tagged `v<version>` and upload, from `dist/`,
    `IDMPro-Store-Setup-<version>.exe`, its `.blockmap`, and `store.yml`.
    Only the store build is released. The regular build's `latest.yml` is left
@@ -525,8 +575,6 @@ Copies older than 1.0.2 have no updater and need 1.0.2 installed by hand once.
   in-page panel.
 - **DASH (`.mpd`) streams** on sites the extractor does not know. Only HLS is
   captured.
-- **Firefox.** It uses a different extension API surface and a different
-  registry path for native hosts.
 - **DRM-protected streams.** Not a gap to be filled — Netflix/Spotify-style
   content is encrypted by design and IDM cannot download it either.
 - **FTP, torrents, proxy support.** HTTP and HTTPS only.
