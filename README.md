@@ -15,6 +15,9 @@ Chrome or Edge.
   extraction and ffmpeg for muxing. The streams themselves are fetched by the
   normal engine, so video downloads get the same parallel connections and the
   same resume behaviour as any other file.
+- **Stream capture for every other site** — when yt-dlp has never heard of a
+  site, the extension still sees the HLS playlist the page's own player
+  requests, and the engine downloads that directly.
 - **In-page download panel** — a button floats over any video on any page;
   clicking it lists the real available qualities and sends the chosen one
   straight to the queue.
@@ -174,6 +177,7 @@ node scripts/test-engine.js         # engine correctness
 node scripts/test-integration.js    # the whole browser handoff chain
 node scripts/test-video.js          # format selection and tool presence
 node scripts/test-video.js --live   # downloads a real video end to end
+node scripts/test-hls.js            # caught streams: playlists, segments, mp4
 ```
 
 `test-engine.js` runs a 24 MB download against a local range-capable server,
@@ -193,6 +197,14 @@ ffmpeg whether the result actually contains both a video and an audio stream,
 then repeats the exact round trip the in-page panel performs: list the
 qualities, pick the lowest one, and confirm the file that comes back really is
 that resolution rather than the best available.
+
+`test-hls.js` stands a local server in for a streaming site's CDN: a master
+playlist, its variants, an AES-128 key and the segments. It checks which
+playlist is chosen out of everything a tab requested, the quality menu,
+decryption, that cookies never reach a second host, resume after a failure, and
+that DRM and live streams are refused with a reason. It then has ffmpeg cut a
+real clip into segments, both MPEG-TS and fragmented MP4, sends each through
+the queue, and confirms an `.mp4` with picture and sound comes out.
 
 ---
 
@@ -233,6 +245,46 @@ are not in the hardcoded list.
 because those remux into a `.mp4` that plays everywhere. Failing that, a webm
 pair; failing that, any pair into `.mkv`; failing that, a single progressive
 file with no muxing needed at all.
+
+### Sites the extractor does not know
+
+yt-dlp covers a long list of sites, not all of them. A site it has no extractor
+for answers `Unsupported URL`, and its `<video>` element is no help either: it
+holds a `blob:` address, because the player feeds it from script.
+
+What every such player still has to do is fetch its stream, and nearly always
+that is HLS: a text playlist naming a few hundred short segments. So the
+extension watches for it:
+
+```
+  background.js   webRequest sees a response that is a playlist (.m3u8, or an
+                  mpegurl content type) and notes its address against the tab
+  panel           the extractor fails -> asks for the tab's playlists instead
+  hls.js          reads them, finds the master among them, lists its qualities
+  downloading     HlsDownload fetches the chosen playlist's segments over N
+                  connections, each to its own file, then joins them in order
+  merging         ffmpeg copies the result into an .mp4, muxing in the separate
+                  audio playlist when the stream has one
+```
+
+`HlsDownload` stands where a `DownloadTask` would inside `VideoTask`, with the
+same surface, so nothing above it changes. Underneath it is different because
+there is no byte range to split: the parallelism is across segments, and a
+finished segment is a file on disk, which makes resume a matter of not fetching
+what is already there.
+
+A tab reports several playlists — the master, the variants the player went on
+to load from it, leftovers from the previous episode on a single-page site. The
+one downloaded is the newest that no master points at.
+
+Cookies are collected for the playlist's host and sent only there. Segments and
+keys often sit on a different host, which is never shown them.
+
+AES-128 with a key the server hands to any client is part of the HLS format and
+is decrypted like every player does. `SAMPLE-AES`, or any key format other than
+`identity`, means the key lives in the browser's content decryption module:
+that is DRM, and the stream is refused with a message rather than saved as a
+file that will not play. Live playlists are refused too, since they never end.
 
 Two things worth knowing:
 
@@ -392,8 +444,12 @@ Implementation notes worth keeping:
 - Single-page sites swap their player without a navigation event, so panels are
   pruned whenever their `<video>` leaves the DOM. Without that, browsing
   YouTube would pile up dead panels and live listeners.
-- If the extractor has nothing to offer, the panel falls back to the player's
-  own `currentSrc` when that is a plain HTTP(S) file.
+- If the extractor has nothing to offer, the panel asks the background worker
+  for the playlists this tab's player requested (`get-stream-formats`) and
+  lists their qualities instead. The reply has the same shape, marked
+  `protocol: 'hls'`, so the same menu renders it.
+- Failing that too, it falls back to the player's own `currentSrc` when that is
+  a plain HTTP(S) file.
 
 ---
 
@@ -419,11 +475,56 @@ renamed into place only when every segment reports complete.
 
 ---
 
+## Updates
+
+Installed copies keep themselves up to date from this repo's GitHub releases,
+using electron-updater (`src/main/updater.js`, rules in
+`src/main/update-policy.js`). They check 15 seconds after starting and every
+6 hours after that; Settings and the tray menu have "Check for updates".
+
+- **A normal update** asks first. *Update* downloads it in the background,
+  then offers *Restart now*; otherwise it installs the next time the app
+  closes. *Later* asks again in 3 days, and nothing is downloaded meanwhile.
+- **A required update** is set in `update-policy.json` on the `master` branch:
+
+  ```json
+  { "minimumVersion": "1.1.0", "message": "Licensing needs version 1.1.0." }
+  ```
+
+  Any copy older than `minimumVersion` stops downloading, accepts nothing
+  new, and installs the update by itself. The last minimum it saw is
+  remembered, so going offline does not lift the block. Lowering the number
+  lifts it. Takes effect at each copy's next check.
+
+The regular and store builds read separate feeds, `latest.yml` and
+`store.yml`, so neither ever installs the other's installer.
+
+### Releasing an update
+
+1. Raise `version` in `package.json`. Every release needs a new number: an
+   installer replaced under the same version is never offered to anyone.
+2. `npm run dist` and `npm run dist:store`.
+3. Create a GitHub release tagged `v<version>` and upload, from `dist/`,
+   `IDMPro-Store-Setup-<version>.exe`, its `.blockmap`, and `store.yml`.
+   Only the store build is released. The regular build's `latest.yml` is left
+   off, so regular installs never update themselves.
+4. Publish it as the latest release. Copies start finding it at their next
+   check. The `.blockmap` lets them download only what changed.
+
+Copies older than 1.0.2 have no updater and need 1.0.2 installed by hand once.
+
+---
+
 ## Not implemented
 
-- **Raw HLS/`.m3u8` links pasted directly.** Video *pages* work through the
-  extractor, but pasting a bare manifest URL is not handled: the engine would
-  need to fetch every segment and concatenate them itself.
+- **Raw HLS/`.m3u8` links pasted directly.** A stream is downloaded when the
+  in-page panel offers it, but pasting a bare manifest URL into "Add URL" still
+  saves the playlist text rather than the video.
+- **Caught streams from the right-click menu.** "Download this video" still
+  sends the page to the extractor only; the playlist fallback lives in the
+  in-page panel.
+- **DASH (`.mpd`) streams** on sites the extractor does not know. Only HLS is
+  captured.
 - **Firefox.** It uses a different extension API surface and a different
   registry path for native hosts.
 - **DRM-protected streams.** Not a gap to be filled — Netflix/Spotify-style
